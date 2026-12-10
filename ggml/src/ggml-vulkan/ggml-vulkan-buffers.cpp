@@ -1,5 +1,6 @@
 #include "ggml-vulkan-common.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -279,6 +280,108 @@ static size_t ggml_vk_host_allocation_find(const void * ptr) {
     return SIZE_MAX;
 }
 
+// pinned memory uses a host heap with a kernel limit (amdgpu: GTT). RADV allocates past this limit and then fails at submit with device lost, so check the heap first.
+// GGML_VK_PINNED_MEMORY_LIMIT=<bytes> sets the limit, 0 disables pinned memory
+static size_t ggml_vk_pinned_memory_limit_override() {
+    static const size_t limit = []() -> size_t {
+        const char * env = getenv("GGML_VK_PINNED_MEMORY_LIMIT");
+        if (env == nullptr || *env == '\0') {
+            return SIZE_MAX;
+        }
+        char * end = nullptr;
+        const unsigned long long value = std::strtoull(env, &end, 10);
+        if (end == env || *end != '\0') {
+            GGML_LOG_WARN("ggml_vulkan: ignoring invalid GGML_VK_PINNED_MEMORY_LIMIT=%s (expected a size in bytes)\n", env);
+            return SIZE_MAX;
+        }
+        return (size_t) value;
+    }();
+    return limit;
+}
+
+// caller must hold host_allocations_mutex
+static size_t ggml_vk_pinned_bytes_locked(size_t dev_idx) {
+    size_t total = 0;
+    for (const vk_host_allocation & entry : vk_instance.host_allocations) {
+        if (entry.views[dev_idx] != nullptr) {
+            total += entry.size;
+        }
+    }
+    return total;
+}
+
+static bool ggml_vk_pinned_memory_fits(const vk_device & device, size_t size, size_t pinned) {
+    const size_t override_limit = ggml_vk_pinned_memory_limit_override();
+
+    const bool membudget = device->idx < vk_instance.device_supports_membudget.size() &&
+                           vk_instance.device_supports_membudget[device->idx];
+
+    vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget_props;
+    vk::PhysicalDeviceMemoryProperties2 mem_props2 = {};
+    if (membudget) {
+        mem_props2.pNext = &budget_props;
+    }
+    device->physical_device.getMemoryProperties2(&mem_props2);
+    const vk::PhysicalDeviceMemoryProperties & mem_props = mem_props2.memoryProperties;
+
+    // the heap that ggml_vk_host_malloc / ggml_vk_buffer_from_host_ptr allocate from
+    const vk::MemoryPropertyFlags host_flags[] = {
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+        vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+    };
+    uint32_t heap_idx = UINT32_MAX;
+    for (const vk::MemoryPropertyFlags & flags : host_flags) {
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount && heap_idx == UINT32_MAX; i++) {
+            if ((mem_props.memoryTypes[i].propertyFlags & flags) == flags) {
+                heap_idx = mem_props.memoryTypes[i].heapIndex;
+            }
+        }
+        if (heap_idx != UINT32_MAX) {
+            break;
+        }
+    }
+
+    if (heap_idx == UINT32_MAX) {
+        return override_limit == SIZE_MAX || pinned + size <= override_limit;
+    }
+
+    const size_t heap_size = (size_t) mem_props.memoryHeaps[heap_idx].size;
+    // keep space for staging, compute buffers and other users of the heap
+    const size_t reserve = std::max<size_t>(512ull * 1024 * 1024, heap_size / 10);
+
+    size_t limit = heap_size > reserve ? heap_size - reserve : 0;
+    if (override_limit != SIZE_MAX) {
+        limit = override_limit;
+    }
+
+    bool fits = pinned + size <= limit;
+
+    // the driver budget also counts other processes
+    size_t budget = 0;
+    size_t usage  = 0;
+    if (fits && membudget && override_limit == SIZE_MAX && budget_props.heapBudget[heap_idx] > 0) {
+        // drivers may report heapBudget > heap size, see https://github.com/ggml-org/llama.cpp/issues/29277
+        budget = std::min<size_t>(budget_props.heapBudget[heap_idx], heap_size);
+        usage  = budget_props.heapUsage[heap_idx];
+        fits   = usage + size <= budget;
+    }
+
+    static std::atomic<bool> warned { false };
+    if (!fits && !warned.exchange(true)) {
+        const double MiB = 1024.0 * 1024.0;
+        if (budget > 0) {
+            GGML_LOG_WARN("ggml_vulkan: %s: pinned memory budget reached (%.0f MiB in use + %.0f MiB requested > %.0f MiB available in the %.0f MiB GPU-mappable host heap), using pageable memory for the rest\n",
+                          device->name.c_str(), usage / MiB, size / MiB, budget / MiB, heap_size / MiB);
+        } else {
+            GGML_LOG_WARN("ggml_vulkan: %s: pinned memory limit reached (%.0f MiB pinned + %.0f MiB requested > %.0f MiB limit for the %.0f MiB GPU-mappable host heap), using pageable memory for the rest\n",
+                          device->name.c_str(), pinned / MiB, size / MiB, limit / MiB, heap_size / MiB);
+        }
+        GGML_LOG_WARN("ggml_vulkan: set GGML_VK_PINNED_MEMORY_LIMIT=<bytes> to change the limit, or 0 to disable pinned memory\n");
+    }
+
+    return fits;
+}
+
 void * ggml_vk_host_malloc(size_t size) {
     VK_LOG_MEMORY("ggml_vk_host_malloc(" << size << ")");
 
@@ -302,6 +405,16 @@ void * ggml_vk_host_malloc(size_t size) {
     }
 
     vk_device dev0 = ggml_vk_get_device(0);
+
+    size_t pinned;
+    {
+        std::shared_lock<std::shared_mutex> guard(vk_instance.host_allocations_mutex);
+        pinned = ggml_vk_pinned_bytes_locked(dev0->idx);
+    }
+    if (!ggml_vk_pinned_memory_fits(dev0, size, pinned)) {
+        return nullptr;
+    }
+
     vk_buffer buf;
     try {
         buf = ggml_vk_create_buffer(dev0, size,
@@ -367,10 +480,16 @@ void ggml_vk_host_get(const vk_device& device, const void * ptr, vk_buffer& buf,
 
     if (entry.views[device->idx] == nullptr) {
         const uint32_t bit = 1u << device->idx;
-        if (!vk_instance.multi_device || !vk_instance.device_host_buffer_import[device->idx] || (vk_instance.host_import_failed & bit)) {
+        if (!vk_instance.multi_device || !vk_instance.device_host_buffer_import[device->idx] || (vk_instance.host_import_failed & bit) ||
+            (entry.import_skipped & bit)) {
             return;
         }
         GGML_ASSERT(device->external_memory_host);
+        // imported memory is pinned too
+        if (!ggml_vk_pinned_memory_fits(device, entry.size, ggml_vk_pinned_bytes_locked(device->idx))) {
+            entry.import_skipped |= bit;
+            return;
+        }
         // const only propagates from the const context; the pointee is mutable
         entry.views[device->idx] = ggml_vk_buffer_from_host_ptr(const_cast<vk_device&>(device), entry.base, entry.size);
         if (entry.views[device->idx] == nullptr) {

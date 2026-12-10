@@ -1454,6 +1454,7 @@ struct vk_host_allocation {
     void *    base = nullptr;
     size_t    size = 0;
     vk_buffer views[GGML_VK_MAX_DEVICES];  // indexed by device->idx; null = not (yet) mapped here
+    uint32_t  import_skipped = 0;          // bitmask by device->idx: not imported, over the pinned memory limit
 };
 
 struct vk_instance_t {
